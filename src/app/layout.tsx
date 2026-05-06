@@ -1,21 +1,22 @@
-import './globals.css';
+import type { Metadata } from "next";
+import "./globals.css";
 
-export const metadata = {
-  title: 'MindShift — AI-Powered CBT Thought Records',
-  description: 'Track your thoughts, identify cognitive distortions, and reframe your thinking with AI-guided CBT therapy.',
-  icons: { icon: '/icon.svg' },
-  viewport: 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no',
+export const metadata: Metadata = {
+  title: "MindShift — AI-Powered CBT Thought Records",
+  description: "Identify thinking traps and reshape your thoughts through guided CBT conversations.",
+  icons: {
+    icon: "/favicon.ico",
+  },
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
     <html lang="en">
-      <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-      </head>
-      <body className="min-h-screen font-body antialiased touch-manipulation">
-        {children}
-      </body>
+      <body>{children}</body>
     </html>
   );
 }

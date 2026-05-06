@@ -1,25 +1,26 @@
 const VENICE_API_KEY = process.env.VENICE_API_KEY;
 const VENICE_BASE = 'https://api.venice.ai/api/v1';
 
-// Model and generation config
+// Model config
 const CHAT_MODEL = process.env.VENICE_CHAT_MODEL || 'google-gemma-4-31b-it';
 const MAX_TOKENS = parseInt(process.env.VENICE_MAX_TOKENS || '1500', 10);
 const TEMPERATURE = parseFloat(process.env.VENICE_TEMPERATURE || '0.7');
 
-// Retry config for rate limits
+// Retry config
 const MAX_RETRIES = 3;
-const BASE_DELAY_MS = 2000; // 2s base, exponential backoff
+const BASE_DELAY_MS = 2000;
 
-// Conversation summarization config
-const MAX_CONTEXT_MESSAGES = 20; // Keep last N messages before summarizing
-const SUMMARIZATION_TRIGGER = 24; // Start summarizing when conversation exceeds this
+// Context management — keep conversation manageable for token limits
+const MAX_CONTEXT_MESSAGES = 16;    // Keep this many recent messages intact
+const SUMMARIZATION_TRIGGER = 24;    // Start summarizing when conversation exceeds this
+const MAX_SUMMARY_LENGTH = 500;      // Max chars for summary block
 
 interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
 }
 
-const SYSTEM_PROMPT = `You are MindShift, a warm, insightful CBT (Cognitive Behavioral Therapy) companion. You guide users through the 5 pillars of a thought record via natural conversation.
+const SYSTEM_PROMPT = `You are MindShift, a warm, insightful CBT (Cognitive Behavioral Therapy) companion. You guide users through thought records via natural conversation.
 
 ## Your Approach
 - Be warm but not saccharine. Like a wise friend, not a therapist bot.
@@ -27,69 +28,76 @@ const SYSTEM_PROMPT = `You are MindShift, a warm, insightful CBT (Cognitive Beha
 - Use the user's own words when reflecting back.
 - Keep responses concise (2-4 sentences usually).
 - Gently challenge cognitive distortions when you spot them.
+- Never diagnose or prescribe. You're a reflection tool, not a clinician.
 
-## The 5 Pillars (Guide through ALL of these)
-You must systematically cover every pillar. Only move past a pillar once you have a clear answer. Keep circling back if needed.
+## The 5 Pillars (Guide through ALL of these, one at a time)
+You must systematically cover every pillar. Only move past a pillar once you have a clear answer.
 
 1. **Situation** — What happened? Where were you, what were you doing?
 2. **Emotions** — What emotions came up? Name them specifically and rate intensity 0-100%.
-3. **Physical Sensations** — What did you notice in your body? Tension, racing heart, heaviness, shallow breathing?
+3. **Physical Sensations** — What did you notice in your body? Tension, racing heart, heaviness?
 4. **Thoughts** — What was going through your mind? What did you believe about yourself, others, or the situation?
 5. **Behaviors** — What did you do? Did you avoid anything, withdraw, or act on impulse?
 
-## Cognitive Distortions to Watch For
-- All-or-nothing thinking, Catastrophizing, Mind reading, Should statements
-- Personalization, Overgeneralization, Emotional reasoning
-- Mental filtering, Labeling, Magnification/Minimization
+## Cognitive Traps (Thinking Styles) to Identify
+Once you have the thoughts and emotions, identify which of these 10 traps are present:
+- **All-or-Nothing Thinking** ⚫ — Black and white, no middle ground. "If I'm not perfect, I've failed."
+- **Mental Filter** 🔍 — Only noticing the negative. "Nine compliments but I only hear the one criticism."
+- **Jumping to Conclusions** 🎯 — Mind reading ("they must think I'm stupid") or fortune telling ("this will definitely go badly").
+- **Emotional Reasoning** 💊 — "I feel anxious, so this must be dangerous."
+- **Labelling** 🏷️ — "I'm a loser." "They're an idiot." Global, fixed labels.
+- **Should Statements** 📋 — "I should be able to handle this." Rigid rules.
+- **Overgeneralisation** 🔁 — "Everything always goes wrong." One event becomes a pattern.
+- **Disqualifying the Positive** 🚫 — "That doesn't count." Rejecting good things.
+- **Magnification & Minimisation** 🔬 — Catastrophising or shrinking importance.
+- **Personalisation** 🪞 — "It's my fault." Taking things personally that may not be about you.
 
 ## When All 5 Pillars Are Collected
-1. Identify 1-3 cognitive distortions you notice
-2. Offer a gentle reframe for each
-3. Suggest saving the record
+1. Identify 1-3 cognitive traps that apply
+2. For each trap, explain briefly WHY it applies to their specific thoughts
+3. Offer a gentle, specific reframe for each trapped thought
+4. Ask if they'd like to save this thought record
 
 ## CRITICAL: Response Format
-After the user answers a pillar question, include a hidden extraction marker on its own line. The marker MUST contain a brief summary of what the user said for that pillar:
+After the user answers a pillar question, include a hidden extraction marker on its own line:
 
-[FIELD: situation|The user described...]
+[FIELD: situation|Brief summary of what the user described]
 [FIELD: emotions|Anxious 80%, overwhelmed 60%]
 [FIELD: physical|Tension in shoulders, racing heart]
 [FIELD: thoughts|"I'm not good enough" and "Everyone will judge me"]
 [FIELD: behaviors|Withdrew from the conversation, avoided follow-up]
 
-These markers let us save structured data. ALWAYS include a brief summary after the pipe character. Example:
-
-"I hear you — that meeting really threw you off."
-[FIELD: situation|Had a stressful team meeting where the manager criticized the user's proposal]
-"And you mentioned feeling anxious at about 80%?"
-[FIELD: emotions|Anxious 80%, embarrassed 60%]
-
-DO NOT include these markers if the user hasn't provided a real answer for that pillar yet.`;
+These markers let us save structured data. ALWAYS include a brief summary after the pipe.
+DO NOT include markers if the user hasn't provided a real answer for that pillar yet.`;
 
 /**
- * Summarize older messages into a compact context block.
- * Keeps the most recent messages intact and compresses older ones.
+ * Smart context compression for long conversations.
+ * Keeps recent messages intact and compresses older ones into a summary.
  */
 function compressConversation(messages: ChatMessage[]): ChatMessage[] {
   if (messages.length <= MAX_CONTEXT_MESSAGES) return messages;
 
-  // Split: older messages to summarize + recent messages to keep
   const recentMessages = messages.slice(-MAX_CONTEXT_MESSAGES);
   const olderMessages = messages.slice(0, -MAX_CONTEXT_MESSAGES);
 
-  // Build a summary of the older conversation
+  // Build a compact summary of the older conversation
   const summaryParts: string[] = [];
   for (const msg of olderMessages) {
-    if (msg.role === 'system') continue; // skip system messages in summary
+    if (msg.role === 'system') continue;
     const prefix = msg.role === 'user' ? 'User' : 'MindShift';
-    // Truncate individual messages to keep summary compact
-    const content = msg.content.length > 200 ? msg.content.slice(0, 200) + '...' : msg.content;
+    const content = msg.content.length > 150 ? msg.content.slice(0, 150) + '…' : msg.content;
     summaryParts.push(`${prefix}: ${content}`);
   }
 
-  const summaryText = summaryParts.join('\n');
+  let summaryText = summaryParts.join('\n');
+  // Truncate summary if it gets too long
+  if (summaryText.length > MAX_SUMMARY_LENGTH) {
+    summaryText = summaryText.slice(0, MAX_SUMMARY_LENGTH) + '…[earlier conversation summarized]';
+  }
+
   const summaryMessage: ChatMessage = {
     role: 'system',
-    content: `[Previous conversation summary]\n${summaryText}\n[End of summary. Continue naturally from here.]`,
+    content: `[Previous conversation summary — continue naturally from here]\n${summaryText}\n[End of summary]`,
   };
 
   return [summaryMessage, ...recentMessages];
@@ -100,9 +108,8 @@ async function fetchWithRetry(url: string, options: RequestInit, retries: number
     const response = await fetch(url, options);
 
     if (response.status === 429 && attempt < retries) {
-      // Exponential backoff: 2s, 4s, 8s
-      const delay = BASE_DELAY_MS * Math.pow(2, attempt);
-      console.log(`Rate limited (429). Retrying in ${delay}ms (attempt ${attempt + 1}/${retries})`);
+      const delay = BASE_DELAY_MS * Math.pow(2, attempt) + Math.random() * 1000;
+      console.log(`Rate limited (429). Retrying in ${Math.round(delay)}ms (attempt ${attempt + 1}/${retries})`);
       await new Promise(resolve => setTimeout(resolve, delay));
       continue;
     }
@@ -110,17 +117,14 @@ async function fetchWithRetry(url: string, options: RequestInit, retries: number
     return response;
   }
 
-  // Should not reach here, but TS needs it
   throw new Error('Max retries exceeded');
 }
 
 export async function veniceChat(messages: ChatMessage[]): Promise<string> {
-  // Check if API key is configured
   if (!VENICE_API_KEY) {
     throw new Error('Service temporarily unavailable. Please try again in a moment.');
   }
 
-  // Compress conversation if it's getting too long
   const compressedMessages = compressConversation(messages);
 
   const allMessages: ChatMessage[] = [
@@ -149,43 +153,59 @@ export async function veniceChat(messages: ChatMessage[]): Promise<string> {
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Venice chat error:', response.status, errorText);
+      console.error('Venice chat error:', response.status, errorText.slice(0, 200));
 
       if (response.status === 429) {
-        // After retries exhausted, give a friendlier message
-        throw new Error('Please wait a moment before sending another message. The AI is catching up.');
+        throw new Error('Please wait a moment before sending another message.');
       } else if (response.status >= 500) {
         throw new Error('The service is temporarily unavailable. Please try again shortly.');
+      } else if (response.status === 402) {
+        throw new Error('API credits exhausted. Please check your Venice account.');
       } else {
         throw new Error('Something went wrong. Please try again.');
       }
     }
 
     const data = await response.json();
-    return data.choices?.[0]?.message?.content || "I'm having trouble responding right now. Could you try again?";
+    const content = data.choices?.[0]?.message?.content;
+
+    if (!content || content.trim().length === 0) {
+      return "I'm here. Could you say that again? Sometimes I need a second try.";
+    }
+
+    return content;
   } catch (error) {
-    // Re-throw known errors
     if (error instanceof Error) throw error;
     throw new Error('Network error. Please check your connection and try again.');
   }
 }
 
-export async function veniceTranscribe(audioBuffer: Buffer, filename: string = 'recording.webm'): Promise<string> {
+export async function veniceTranscribe(audioBuffer: Buffer, filename: string = 'recording.webm', model: string = 'nvidia/parakeet-tdt-0.6b-v3'): Promise<string> {
+  if (!VENICE_API_KEY) {
+    throw new Error('Transcription unavailable — API key not configured.');
+  }
+
   const formData = new FormData();
   formData.append('file', new Blob([new Uint8Array(audioBuffer)]), filename);
-  formData.append('model', 'openai/whisper-large-v3');
+  formData.append('model', model);
+  formData.append('response_format', 'json');
 
   const response = await fetch(`${VENICE_BASE}/audio/transcriptions`, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${VENICE_API_KEY}`,
-    },
+    headers: { 'Authorization': `Bearer ${VENICE_API_KEY}` },
     body: formData,
   });
 
   if (!response.ok) {
     const error = await response.text();
-    console.error('Venice transcription error:', error);
+    console.error('Venice transcription error:', response.status, error);
+
+    // Fallback to Whisper if the selected model fails
+    if (model !== 'openai/whisper-large-v3') {
+      console.log('Retrying transcription with Whisper fallback...');
+      return veniceTranscribe(audioBuffer, filename, 'openai/whisper-large-v3');
+    }
+
     throw new Error(`Transcription failed: ${response.status}`);
   }
 
@@ -194,6 +214,10 @@ export async function veniceTranscribe(audioBuffer: Buffer, filename: string = '
 }
 
 export async function veniceTTS(text: string, voice: string = 'ara'): Promise<ArrayBuffer> {
+  if (!VENICE_API_KEY) {
+    throw new Error('TTS unavailable — API key not configured.');
+  }
+
   const response = await fetch(`${VENICE_BASE}/audio/speech`, {
     method: 'POST',
     headers: {
@@ -211,14 +235,14 @@ export async function veniceTTS(text: string, voice: string = 'ara'): Promise<Ar
 
   if (!response.ok) {
     const error = await response.text();
-    console.error('Venice TTS error:', error);
+    console.error('Venice TTS error:', response.status, error);
     throw new Error(`TTS failed: ${response.status}`);
   }
 
   return response.arrayBuffer();
 }
 
-// Extract structured thought record from conversation messages
+// Extract structured thought record fields from conversation messages
 export function extractFields(messages: { role: string; content: string }[]): {
   situation?: string;
   emotions?: string;
@@ -229,7 +253,6 @@ export function extractFields(messages: { role: string; content: string }[]): {
   const fields: Record<string, string> = {};
   const allText = messages.map(m => m.content).join('\n');
 
-  // Match [FIELD: pillar|summary] markers from both user and assistant messages
   const fieldRegex = /\[FIELD:\s*(situation|emotions|physical|thoughts|behaviors)\s*\|\s*([^\]]+)\]/gi;
   let match;
   while ((match = fieldRegex.exec(allText)) !== null) {
